@@ -217,6 +217,39 @@ func speakersMuted() -> Bool? {
     return known ? false : nil
 }
 
+/// The default output volume, 0...1. Returns nil if CoreAudio can't report it.
+func outputVolume() -> Float32? {
+    var device = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                          mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &device) == noErr else { return nil }
+
+    var muted: UInt32 = 0
+    size = 4
+    addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
+                                      mScope: kAudioDevicePropertyScopeOutput,
+                                      mElement: kAudioObjectPropertyElementMain)
+    if AudioObjectHasProperty(device, &addr),
+       AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &muted) == noErr,
+       muted != 0 {
+        return 0
+    }
+
+    for element in [kAudioObjectPropertyElementMain, 1] {
+        var volume: Float32 = 1
+        size = 4
+        addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                          mScope: kAudioDevicePropertyScopeOutput,
+                                          mElement: element)
+        if AudioObjectHasProperty(device, &addr),
+           AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &volume) == noErr {
+            return min(1, max(0, volume))
+        }
+    }
+    return nil
+}
+
 // MARK: - Touch (for "play it")
 
 struct Contact { var down = false; var x: Float = 0; var y: Float = 0; var size: Float = 0 }
@@ -774,7 +807,7 @@ func sayAnything() {
 
 // MARK: - Bass feel (system audio → trackpad)
 // nospeaker --bass [--band sub|low|mid|high|full|LO-HI] [--mode translate|direct|hybrid]
-//                  [--gain 0.1-2] [--sensitivity 0.1-2] [--bass-file audio.mp3]
+//                  [--gain 0.1-0.5] [--sensitivity 0-2] [--bass-file audio.mp3]
 // keys: b on/off  [ ] band  m mode  - + gain  , . sensitivity  q quit
 
 func makeLock() -> UnsafeMutablePointer<os_unfair_lock> {
@@ -793,10 +826,10 @@ let bassBands: [BassBand] = [
 enum MapMode: String { case auto, translate, direct, hybrid }
 struct BassConfig {
     var enabled = true
-    var band = bassBands[1]
+    var band = bassBands[2]
     var mode = MapMode.auto
-    var gain = 1.0          // scales motor level (play() still clamps to 1)
-    var sensitivity = 1.0   // higher = more kicks detected
+    var gain = 0.5          // scales motor level (play() still clamps to 1)
+    var sensitivity = 0.10  // higher = more kicks detected
 }
 let bassCfgLock = makeLock()
 var bassConfig = BassConfig()
@@ -1101,6 +1134,7 @@ var bassEngineRef: BassEngine?
 var bassSavedTermios = termios()
 var bassSavedFlags: Int32 = 0
 var bassKeysOn = false
+var bassGainOffset = 0.0
 
 func pollBassKeys() {
     var b = [UInt8](repeating: 0, count: 16)
@@ -1113,22 +1147,37 @@ func pollBassKeys() {
         case "b": bass { $0.enabled.toggle() }
         case "]": bass { c in let k = bassBands.firstIndex(of: c.band) ?? 0; c.band = bassBands[min(bassBands.count - 1, k + 1)] }
         case "[": bass { c in let k = bassBands.firstIndex(of: c.band) ?? 0; c.band = bassBands[max(0, k - 1)] }
-        case "+", "=": bass { $0.gain = min(2, $0.gain * 1.15) }
-        case "-": bass { $0.gain = max(0.1, $0.gain / 1.15) }
-        case ".": bass { $0.sensitivity = min(2, $0.sensitivity * 1.15) }
-        case ",": bass { $0.sensitivity = max(0.1, $0.sensitivity / 1.15) }
+        case "+", "=":
+            bass { c in
+                let old = c.gain
+                c.gain = min(0.5, c.gain * 1.15)
+                bassGainOffset += c.gain - old
+            }
+        case "-":
+            bass { c in
+                let old = c.gain
+                c.gain = max(0.1, c.gain / 1.15)
+                bassGainOffset += c.gain - old
+            }
+        case ".": bass { $0.sensitivity = min(2, max(0.1, $0.sensitivity) * 1.15) }
+        case ",": bass { $0.sensitivity = max(0, $0.sensitivity / 1.15) }
         case "m": bass { c in c.mode = modes[((modes.firstIndex(of: c.mode) ?? 0) + 1) % modes.count] }
         default: break
         }
     }
 }
 
+func gainFromOutputVolume(_ volume: Float32) -> Double {
+    min(0.5, max(0.1, 0.1 + Double(min(1, max(0, volume))) * 0.4))
+}
+
 func bassHUD(_ c: BassConfig, _ f: BassFrame) {
     let m = BassEngine.resolve(c)
     let meter = f.active ? asciiBar(Double(f.level), width: 12) : "[ silent   ]"
+    let macVolume = outputVolume().map { " | vol \(Int(($0 * 100).rounded()))%" } ?? ""
     let line = " bass \(c.enabled ? "ON " : "OFF") | \(c.band.name) \(Int(c.band.lo))-\(Int(c.band.hi)) Hz | "
         + "\(c.mode == .auto ? "auto>" : "")\(m.rawValue) | gain \(String(format: "%.2f", c.gain)) | "
-        + "sens \(String(format: "%.2f", c.sensitivity)) | \(meter)"
+        + "sens \(String(format: "%.2f", c.sensitivity))\(macVolume) | \(meter)"
     fputs("\r\u{1B}[K" + line, stdout); fflush(stdout)
 }
 
@@ -1152,6 +1201,12 @@ final class BassEngine {
         var t = 0.0, lastHUD = 0.0
         while !bassQuit && !source.finished {
             pollBassKeys()
+            if let volume = outputVolume() {
+                let gain = min(0.5, max(0.1, gainFromOutputVolume(volume) + bassGainOffset))
+                if abs(bassSnapshot().cfg.gain - gain) > 0.01 {
+                    bass { $0.gain = gain }
+                }
+            }
             let c = bassSnapshot().cfg, f = analyzer.latest(), tNow = now()
             var step = 0.005
             if c.enabled, f.active, let m = mappers[BassEngine.resolve(c)] {
@@ -1232,11 +1287,11 @@ func applyBassOptions(band: String?, mode: String?, gain: String?, sensitivity: 
         bass { $0.mode = m }
     }
     if let v = gain {
-        guard let g = Double(v), (0.1...2).contains(g) else { usageError("--gain takes a number from 0.1 to 2.") }
+        guard let g = Double(v), (0.1...0.5).contains(g) else { usageError("--gain takes a number from 0.1 to 0.5.") }
         bass { $0.gain = g }
     }
     if let v = sensitivity {
-        guard let s = Double(v), (0.1...2).contains(s) else { usageError("--sensitivity takes a number from 0.1 to 2.") }
+        guard let s = Double(v), (0...2).contains(s) else { usageError("--sensitivity takes a number from 0 to 2.") }
         bass { $0.sensitivity = s }
     }
 }
@@ -2002,8 +2057,8 @@ if flag("--help") || flag("-h") {
       nospeaker                         the show (space skips a part, q goes to the end)
       nospeaker "any words"             just say something
       nospeaker --bass                  feel your Mac's audio: kicks and bass on the trackpad
-      --band sub|low|mid|high|full|LO-HI   --mode translate|direct|hybrid
-      --gain 0.1-2   --sensitivity 0.1-2   --bass-file song.mp3 (test on a file)
+      --band sub|low|mid|high|full|LO-HI   --mode translate|direct|hybrid (default band: mid)
+      --gain 0.1-0.5   --sensitivity 0-2   --bass-file song.mp3 (test on a file)
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
       --voice Daniel                    any voice from `say -v '?'`
       --dark                            white on black instead of black on white
@@ -2024,8 +2079,8 @@ let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
 let wantsBass = flag("--bass")
 let bassFile = option("--bass-file", example: "song.mp3")
-applyBassOptions(band: option("--band", example: "low"), mode: option("--mode", example: "translate"),
-                 gain: option("--gain", example: "1.0"), sensitivity: option("--sensitivity", example: "1.0"))
+applyBassOptions(band: option("--band", example: "mid"), mode: option("--mode", example: "translate"),
+                 gain: option("--gain", example: "0.5"), sensitivity: option("--sensitivity", example: "1.0"))
 let runBassMode = wantsBass || bassFile != nil
 if let unknown = args.first(where: { $0.hasPrefix("-") }) { usageError("\"\(unknown)\" isn't an option.") }
 
