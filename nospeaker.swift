@@ -772,6 +772,475 @@ func sayAnything() {
     live { $0.inputActive = false }
 }
 
+// MARK: - Bass feel (system audio → trackpad)
+// nospeaker --bass [--band sub|low|mid|high|full|LO-HI] [--mode translate|direct|hybrid]
+//                  [--gain 0.1-2] [--sensitivity 0.1-2] [--bass-file audio.mp3]
+// keys: b on/off  [ ] band  m mode  - + gain  , . sensitivity  q quit
+
+func makeLock() -> UnsafeMutablePointer<os_unfair_lock> {
+    let p = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+    p.initialize(to: os_unfair_lock())
+    return p
+}
+
+// ---- config: the only state the keys/CLI touch ----
+struct BassBand: Equatable { var name: String; var lo: Double; var hi: Double }
+let bassBands: [BassBand] = [
+    .init(name: "sub", lo: 30, hi: 80), .init(name: "low", lo: 60, hi: 150),
+    .init(name: "mid", lo: 150, hi: 400), .init(name: "high", lo: 400, hi: 1000),
+    .init(name: "full", lo: 30, hi: 1000),
+]
+enum MapMode: String { case auto, translate, direct, hybrid }
+struct BassConfig {
+    var enabled = true
+    var band = bassBands[1]
+    var mode = MapMode.auto
+    var gain = 1.0          // scales motor level (play() still clamps to 1)
+    var sensitivity = 1.0   // higher = more kicks detected
+}
+let bassCfgLock = makeLock()
+var bassConfig = BassConfig()
+var bassGen = 0             // bumps on band change so the analyzer rebuilds its filters
+func bass(_ f: (inout BassConfig) -> Void) {
+    os_unfair_lock_lock(bassCfgLock); defer { os_unfair_lock_unlock(bassCfgLock) }
+    let old = bassConfig.band
+    f(&bassConfig)
+    if bassConfig.band != old { bassGen += 1 }
+}
+func bassSnapshot() -> (cfg: BassConfig, gen: Int) {
+    os_unfair_lock_lock(bassCfgLock); defer { os_unfair_lock_unlock(bassCfgLock) }
+    return (bassConfig, bassGen)
+}
+
+// ---- interfaces ----
+protocol AudioSource: AnyObject {
+    /// Delivers mono float buffers and the sample rate. Returns false if it can't start.
+    func start(_ onBuffer: @escaping (UnsafeBufferPointer<Float>, Double) -> Void) -> Bool
+    func stop()
+    var finished: Bool { get }
+}
+struct BassFrame { var active = false; var level: Float = 0; var kickAt = -9.0; var kickAmp = 1.0; var f0 = 0.0 }
+struct MotorOut { var tones: [(hz: Double, amp: Double)] = []; var step = 0.005 }
+protocol MotorMapper { func map(_ f: BassFrame, _ t: Double) -> MotorOut }
+
+// ---- analysis: band-pass, envelope, onsets, f0 ----
+struct Biquad {
+    var b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0, z1 = 0.0, z2 = 0.0
+    static func make(high: Bool, _ fc: Double, _ fs: Double) -> Biquad {
+        let w = 2 * Double.pi * fc / fs, c = cos(w), al = sin(w) / (2 * 0.7071), a0 = 1 + al
+        var q = Biquad()
+        if high { q.b0 = (1 + c) / 2 / a0; q.b1 = -(1 + c) / a0; q.b2 = (1 + c) / 2 / a0 }
+        else { q.b0 = (1 - c) / 2 / a0; q.b1 = (1 - c) / a0; q.b2 = (1 - c) / 2 / a0 }
+        q.a1 = -2 * c / a0; q.a2 = (1 - al) / a0
+        return q
+    }
+    mutating func run(_ x: Double) -> Double {
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+}
+
+final class BandAnalyzer {
+    private let lock = makeLock()
+    private var out = BassFrame()
+    private var gen = -1, lastRate = 0.0
+    private var hp: [Biquad] = [], lp: [Biquad] = []
+    private var fast = 0.0, slow = 0.0, peak = 0.0, prevFast = 0.0
+    private var lastKick = -9.0, armed = true
+    private var decim = 1, decimCount = 0, anaRate = 1000.0
+    private var ring: [Double] = [], lin: [Double] = [], rs: [Double] = []
+    private var ringPos = 0, minLag = 2, maxLag = 8, sinceF0 = 0, f0 = 0.0
+
+    func latest() -> BassFrame {
+        os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
+        return out
+    }
+
+    private func configure(_ b: BassBand, _ rate: Double) {
+        let hi = min(b.hi, rate * 0.45)
+        hp = [Biquad.make(high: true, b.lo, rate), Biquad.make(high: true, b.lo, rate)]
+        lp = [Biquad.make(high: false, hi, rate), Biquad.make(high: false, hi, rate)]
+        decim = max(1, Int(rate / (8 * b.hi)))
+        anaRate = rate / Double(decim); decimCount = 0
+        minLag = max(2, Int(anaRate / b.hi))
+        maxLag = max(minLag + 3, Int(anaRate / b.lo) + 1)
+        let win = max(16, Int(max(0.05, 2.5 / b.lo) * anaRate), 2 * maxLag + 8)
+        ring = [Double](repeating: 0, count: win); lin = ring; ringPos = 0
+        rs = [Double](repeating: 0, count: maxLag + 2)
+        fast = 0; slow = 0; peak = 0; prevFast = 0; f0 = 0; sinceF0 = 0
+    }
+
+    private func estimateF0() {
+        let n = ring.count
+        for k in 0..<n { lin[k] = ring[(ringPos + k) % n] }
+        var best = 0.0
+        for lag in minLag...maxLag {
+            var s = 0.0, ea = 0.0, eb = 0.0
+            for k in 0..<(n - lag) { s += lin[k] * lin[k + lag]; ea += lin[k] * lin[k]; eb += lin[k + lag] * lin[k + lag] }
+            let r = s / max(sqrt(ea * eb), 1e-12)
+            rs[lag] = r; best = max(best, r)
+        }
+        guard best > 0.5 else { f0 = 0; return }
+        var pick = 0
+        for lag in minLag...maxLag where rs[lag] >= 0.85 * best && rs[lag] >= rs[lag - 1] && rs[lag] >= rs[lag + 1] { pick = lag; break }
+        f0 = pick > 0 ? anaRate / Double(pick) : 0
+    }
+
+    func process(_ x: UnsafeBufferPointer<Float>, rate: Double) {
+        let (c, g) = bassSnapshot()
+        if g != gen || rate != lastRate { configure(c.band, rate); gen = g; lastRate = rate }
+        let ratio = 1 + 0.7 / max(0.1, c.sensitivity)
+        let aF = 1 - exp(-1 / (0.004 * rate)), aS = 1 - exp(-1 / (0.150 * rate)), dP = exp(-1 / (3.0 * rate))
+        let tb = now()
+        for i in 0..<x.count {
+            var s = Double(x[i])
+            for k in 0..<2 { s = hp[k].run(s) }
+            for k in 0..<2 { s = lp[k].run(s) }
+            fast += aF * (abs(s) - fast); slow += aS * (abs(s) - slow)
+            peak = max(peak * dP, fast)
+            decimCount += 1
+            if decimCount >= decim { decimCount = 0; ring[ringPos] = s; ringPos = (ringPos + 1) % ring.count; sinceF0 += 1 }
+            if fast < 1.1 * slow { armed = true }
+            if armed, fast > ratio * slow, fast > 3e-4, fast > prevFast, tb - lastKick > 0.08 { lastKick = tb; armed = false }
+            prevFast = fast
+        }
+        let active = peak > 3e-4
+        if sinceF0 >= Int(0.02 * anaRate) { sinceF0 = 0; if active { estimateF0() } else { f0 = 0 } }
+        let level = Float(pow(min(1, fast / max(peak, 1e-4)), 0.6))
+        os_unfair_lock_lock(lock)
+        out = BassFrame(active: active, level: level, kickAt: lastKick, kickAmp: 1.0, f0: f0)
+        os_unfair_lock_unlock(lock)
+    }
+}
+
+// ---- mappers: analysis frame → motor tones ----
+/// Fill after measuring your trackpad (Hz ranges where the glass resonates badly).
+let bassDeadSpots: [ClosedRange<Double>] = []
+func avoidDead(_ hz: Double) -> Double {
+    for r in bassDeadSpots where r.contains(hz) { return r.upperBound + 1 }
+    return hz
+}
+/// Same kick voice as groove(): a fast pitch dive.
+func kickTones(age: Double, amp: Double) -> [(hz: Double, amp: Double)] {
+    guard age >= 0, age < 0.14 else { return [] }
+    return [(150 + 850 * exp(-age / 0.018), amp * 1.17 * exp(-age / 0.05))]
+}
+
+/// Sub-100 Hz content: the motor can't make it, so play a kick thump plus harmonics of the bass pitch
+/// in the motor's loud range (the ear hears the missing fundamental), as groove() does.
+struct TranslateMapper: MotorMapper {
+    func map(_ f: BassFrame, _ t: Double) -> MotorOut {
+        var o = MotorOut()
+        if f.f0 > 0 {
+            var carrier = f.f0
+            while carrier < 80 { carrier *= 2 }
+            while carrier > 300 { carrier /= 2 }
+            o.step = 1 / carrier
+            let env = Double(f.level) * 0.45
+            for (target, w) in [(880.0, 0.6), (1320.0, 0.4)] {
+                o.tones.append((avoidDead(max(1, (target / carrier).rounded()) * carrier), env * w))
+            }
+        }
+        let k = kickTones(age: t - f.kickAt, amp: f.kickAmp)
+        if !k.isEmpty { o.tones += k; o.step = min(o.step, 0.006) }
+        return o
+    }
+}
+/// Band already inside the motor's range: play the detected pitch (and its octave) as-is.
+struct DirectMapper: MotorMapper {
+    func map(_ f: BassFrame, _ t: Double) -> MotorOut {
+        var o = MotorOut()
+        guard f.f0 >= 90, f.f0 <= 4000 else { return o }
+        let hz = avoidDead(f.f0), lv = Double(f.level)
+        o.tones = [(hz, lv)]
+        if hz * 2 <= 4000 { o.tones.append((hz * 2, lv * 0.4)) }
+        o.step = max(1, (0.02 * hz).rounded()) / hz
+        return o
+    }
+}
+struct HybridMapper: MotorMapper {
+    func map(_ f: BassFrame, _ t: Double) -> MotorOut {
+        let a = TranslateMapper().map(f, t), b = DirectMapper().map(f, t)
+        var o = MotorOut()
+        o.tones = a.tones.map { (hz: $0.hz, amp: $0.amp * 0.6) } + b.tones.map { (hz: $0.hz, amp: $0.amp * 0.6) }
+        o.step = b.tones.isEmpty ? a.step : min(a.step, b.step)
+        return o
+    }
+}
+
+// ---- sources ----
+@available(macOS 14.2, *)
+final class SystemTapSource: AudioSource {
+    var finished: Bool { false }
+    private var tap = AudioObjectID(kAudioObjectUnknown), agg = AudioObjectID(kAudioObjectUnknown)
+    private var proc: AudioDeviceIOProcID?
+    private var running = false
+    private let scratch = UnsafeMutablePointer<Float>.allocate(capacity: 32768)
+
+    private func defaultOutputUID() -> String? {
+        var dev = AudioDeviceID(0), sz = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &sz, &dev) == noErr else { return nil }
+        var uid: Unmanaged<CFString>?
+        sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                       mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(dev, &a, 0, nil, &sz, &uid) == noErr, let u = uid else { return nil }
+        return u.takeRetainedValue() as String
+    }
+
+    func start(_ onBuffer: @escaping (UnsafeBufferPointer<Float>, Double) -> Void) -> Bool {
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        desc.name = "nospeaker"
+        desc.muteBehavior = .unmuted      // speakers keep playing
+        desc.isPrivate = true
+        guard AudioHardwareCreateProcessTap(desc, &tap) == noErr, let outUID = defaultOutputUID() else { stop(); return false }
+        let dict: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "nospeaker-tap",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: outUID,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outUID]],
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+                                               kAudioSubTapUIDKey: desc.uuid.uuidString]],
+        ]
+        guard AudioHardwareCreateAggregateDevice(dict as CFDictionary, &agg) == noErr else { stop(); return false }
+        var asbd = AudioStreamBasicDescription(), sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var a = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat,
+                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(tap, &a, 0, nil, &sz, &asbd) == noErr else { stop(); return false }
+        let rate = asbd.mSampleRate, ch = max(1, Int(asbd.mChannelsPerFrame))
+        let nonInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+        let scratch = self.scratch
+        let err = AudioDeviceCreateIOProcIDWithBlock(&proc, agg, nil) { _, inData, _, _, _ in
+            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+            var n = 0
+            if nonInterleaved {
+                guard let first = abl.first else { return }
+                n = min(Int(first.mDataByteSize) / 4, 32768)
+                for i in 0..<n {
+                    var s: Float = 0
+                    for b in abl { s += b.mData!.assumingMemoryBound(to: Float.self)[i] }
+                    scratch[i] = s / Float(abl.count)
+                }
+            } else {
+                guard let b = abl.first, let p = b.mData?.assumingMemoryBound(to: Float.self) else { return }
+                n = min(Int(b.mDataByteSize) / 4 / ch, 32768)
+                for i in 0..<n {
+                    var s: Float = 0
+                    for c in 0..<ch { s += p[i * ch + c] }
+                    scratch[i] = s / Float(ch)
+                }
+            }
+            onBuffer(UnsafeBufferPointer(start: scratch, count: n), rate)
+        }
+        guard err == noErr, AudioDeviceStart(agg, proc) == noErr else { stop(); return false }
+        running = true
+        return true
+    }
+
+    func stop() {
+        if running { AudioDeviceStop(agg, proc); running = false }
+        if let p = proc, agg != kAudioObjectUnknown { AudioDeviceDestroyIOProcID(agg, p); proc = nil }
+        if agg != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(agg); agg = AudioObjectID(kAudioObjectUnknown) }
+        if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap); tap = AudioObjectID(kAudioObjectUnknown) }
+    }
+}
+
+/// Test source: plays a file with afplay (through the speakers) and feeds the same audio to the analyzer.
+final class FileSource: AudioSource {
+    let path: String
+    private var player: Process?
+    private var stopFlag = false
+    private let finishLock = makeLock()
+    private var isFinished = false
+    init(path: String) { self.path = path }
+
+    var finished: Bool {
+        os_unfair_lock_lock(finishLock); defer { os_unfair_lock_unlock(finishLock) }
+        return isFinished
+    }
+
+    func start(_ onBuffer: @escaping (UnsafeBufferPointer<Float>, Double) -> Void) -> Bool {
+        guard let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+              let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)),
+              (try? f.read(into: buf)) != nil, let chd = buf.floatChannelData else { return false }
+        let n = Int(buf.frameLength), ch = Int(buf.format.channelCount), rate = buf.format.sampleRate
+        let mono: [Float] = (0..<n).map { i in var s: Float = 0; for c in 0..<ch { s += chd[c][i] }; return s / Float(ch) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay"); p.arguments = [path]
+        try? p.run(); player = p
+        let t = Thread { [weak self] in
+            var i = 0
+            let start = mach_absolute_time()
+            while i < n, !(self?.stopFlag ?? true) {
+                let m = min(480, n - i)
+                mono[i..<(i + m)].withUnsafeBufferPointer { onBuffer($0, rate) }
+                i += m
+                waitUntil(start + UInt64(Double(i) / rate * ticksPerSecond))
+            }
+            guard let self else { return }
+            os_unfair_lock_lock(self.finishLock)
+            self.isFinished = true
+            os_unfair_lock_unlock(self.finishLock)
+        }
+        t.start()
+        return true
+    }
+    func stop() { stopFlag = true; player?.terminate() }
+}
+
+// ---- engine, keys, HUD ----
+var bassQuit = false
+var bassEngineRef: BassEngine?
+var bassSavedTermios = termios()
+var bassSavedFlags: Int32 = 0
+var bassKeysOn = false
+
+func pollBassKeys() {
+    var b = [UInt8](repeating: 0, count: 16)
+    let n = read(STDIN_FILENO, &b, 16)
+    guard n > 0 else { return }
+    let modes: [MapMode] = [.auto, .translate, .direct, .hybrid]
+    for i in 0..<n {
+        switch Character(UnicodeScalar(b[i])) {
+        case "q": bassQuit = true
+        case "b": bass { $0.enabled.toggle() }
+        case "]": bass { c in let k = bassBands.firstIndex(of: c.band) ?? 0; c.band = bassBands[min(bassBands.count - 1, k + 1)] }
+        case "[": bass { c in let k = bassBands.firstIndex(of: c.band) ?? 0; c.band = bassBands[max(0, k - 1)] }
+        case "+", "=": bass { $0.gain = min(2, $0.gain * 1.15) }
+        case "-": bass { $0.gain = max(0.1, $0.gain / 1.15) }
+        case ".": bass { $0.sensitivity = min(2, $0.sensitivity * 1.15) }
+        case ",": bass { $0.sensitivity = max(0.1, $0.sensitivity / 1.15) }
+        case "m": bass { c in c.mode = modes[((modes.firstIndex(of: c.mode) ?? 0) + 1) % modes.count] }
+        default: break
+        }
+    }
+}
+
+func bassHUD(_ c: BassConfig, _ f: BassFrame) {
+    let m = BassEngine.resolve(c)
+    let meter = f.active ? asciiBar(Double(f.level), width: 12) : "[ silent   ]"
+    let line = " bass \(c.enabled ? "ON " : "OFF") | \(c.band.name) \(Int(c.band.lo))-\(Int(c.band.hi)) Hz | "
+        + "\(c.mode == .auto ? "auto>" : "")\(m.rawValue) | gain \(String(format: "%.2f", c.gain)) | "
+        + "sens \(String(format: "%.2f", c.sensitivity)) | \(meter)"
+    fputs("\r\u{1B}[K" + line, stdout); fflush(stdout)
+}
+
+final class BassEngine {
+    let source: AudioSource
+    let analyzer = BandAnalyzer()
+    let mappers: [MapMode: MotorMapper] = [.translate: TranslateMapper(), .direct: DirectMapper(), .hybrid: HybridMapper()]
+    init(source: AudioSource) { self.source = source }
+
+    func start() -> Bool { let a = analyzer; return source.start { buf, rate in a.process(buf, rate: rate) } }
+    func stop() { source.stop() }
+
+    static func resolve(_ c: BassConfig) -> MapMode {
+        if c.mode != .auto { return c.mode }
+        return c.band.hi <= 120 ? .translate : c.band.lo >= 150 ? .direct : .hybrid
+    }
+
+    /// Same shape as groove(): fixed step, play(), waitUntil().
+    func run() {
+        let start = mach_absolute_time()
+        var t = 0.0, lastHUD = 0.0
+        while !bassQuit && !source.finished {
+            pollBassKeys()
+            let c = bassSnapshot().cfg, f = analyzer.latest(), tNow = now()
+            var step = 0.005
+            if c.enabled, f.active, let m = mappers[BassEngine.resolve(c)] {
+                let o = m.map(f, tNow)
+                let use = Array(o.tones.sorted { $0.amp > $1.amp }.prefix(6))
+                let total = use.reduce(0) { $0 + $1.amp }
+                if total > 0.01 { play(use, ms: o.step * 1000, level: Float(min(1, total * c.gain))); step = o.step }
+            }
+            if tNow - lastHUD > 0.1 { bassHUD(c, f); lastHUD = tNow }
+            t += step
+            let target = start + UInt64(t * ticksPerSecond)
+            if mach_absolute_time() > target + UInt64(0.05 * ticksPerSecond) {   // fell behind: resync
+                t = Double(mach_absolute_time() - start) / ticksPerSecond
+            } else { waitUntil(target) }
+        }
+    }
+}
+
+func bassCleanup() {
+    bassEngineRef?.stop(); bassEngineRef = nil
+    if bassKeysOn {
+        tcsetattr(STDIN_FILENO, TCSANOW, &bassSavedTermios)
+        _ = fcntl(STDIN_FILENO, F_SETFL, bassSavedFlags)
+        bassKeysOn = false
+    }
+}
+
+func runBass(file: String?) -> Never {
+    let source: AudioSource
+    if let file { source = FileSource(path: file) }
+    else if #available(macOS 14.2, *) { source = SystemTapSource() }
+    else { fail("System audio capture needs macOS 14.2 or later.\nTry: nospeaker --bass-file <audio file>", headline: "nospeaker can't capture system audio.") }
+
+    if motorPointer == nil {   // mirror whatever main does after openMotor()
+        let m = openMotor(); motor = m
+        motorPointer = Unmanaged.passUnretained(m as AnyObject).toOpaque()
+    }
+    let engine = BassEngine(source: source)
+    bassEngineRef = engine
+    atexit { bassCleanup() }
+    signal(SIGINT) { _ in bassQuit = true; stopRequested = true }
+    signal(SIGTERM) { _ in bassQuit = true; stopRequested = true }
+
+    if isatty(STDIN_FILENO) != 0 {
+        tcgetattr(STDIN_FILENO, &bassSavedTermios)
+        var t = bassSavedTermios
+        t.c_lflag &= ~tcflag_t(ICANON | ECHO)
+        tcsetattr(STDIN_FILENO, TCSANOW, &t)
+        bassSavedFlags = fcntl(STDIN_FILENO, F_GETFL)
+        _ = fcntl(STDIN_FILENO, F_SETFL, bassSavedFlags | O_NONBLOCK)
+        bassKeysOn = true
+    }
+    guard engine.start() else {
+        fail("It couldn't capture system audio.\nAllow your terminal under System Settings > Privacy & Security > Screen & System Audio Recording, then run it again.",
+             headline: "nospeaker couldn't listen to your Mac.")
+    }
+    fputs("\n keys: b on/off  [ ] band  m mode  - + gain  , . sensitivity  q quit\n\n", stdout)
+    engine.run()
+    bassCleanup()
+    fputs("\n", stdout)
+    if let motor { _ = actuatorClose?(motor) }
+    exit(0)
+}
+
+func applyBassOptions(band: String?, mode: String?, gain: String?, sensitivity: String?) {
+    if let v = band {
+        if let b = bassBands.first(where: { $0.name == v }) { bass { $0.band = b } }
+        else {
+            let p = v.split(separator: "-").compactMap { Double($0) }
+            guard p.count == 2, p[0] >= 30, p[0] < p[1], p[1] <= 4000 else {
+                usageError("--band takes sub, low, mid, high, full, or a range like 80-300 (30 to 4000 Hz).")
+            }
+            bass { $0.band = BassBand(name: "custom", lo: p[0], hi: p[1]) }
+        }
+    }
+    if let v = mode {
+        guard let m = MapMode(rawValue: v) else { usageError("--mode takes translate, direct or hybrid.") }
+        bass { $0.mode = m }
+    }
+    if let v = gain {
+        guard let g = Double(v), (0.1...2).contains(g) else { usageError("--gain takes a number from 0.1 to 2.") }
+        bass { $0.gain = g }
+    }
+    if let v = sensitivity {
+        guard let s = Double(v), (0.1...2).contains(s) else { usageError("--sensitivity takes a number from 0.1 to 2.") }
+        bass { $0.sensitivity = s }
+    }
+}
+
 // MARK: - Terminal
 
 var savedTermios = termios()
@@ -1532,6 +2001,9 @@ if flag("--help") || flag("-h") {
 
       nospeaker                         the show (space skips a part, q goes to the end)
       nospeaker "any words"             just say something
+      nospeaker --bass                  feel your Mac's audio: kicks and bass on the trackpad
+      --band sub|low|mid|high|full|LO-HI   --mode translate|direct|hybrid
+      --gain 0.1-2   --sensitivity 0.1-2   --bass-file song.mp3 (test on a file)
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
       --voice Daniel                    any voice from `say -v '?'`
       --dark                            white on black instead of black on white
@@ -1550,6 +2022,11 @@ if let v = voiceName, !voiceExists(v) {
 applyTheme(light: !flag("--dark"))
 let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
+let wantsBass = flag("--bass")
+let bassFile = option("--bass-file", example: "song.mp3")
+applyBassOptions(band: option("--band", example: "low"), mode: option("--mode", example: "translate"),
+                 gain: option("--gain", example: "1.0"), sensitivity: option("--sensitivity", example: "1.0"))
+let runBassMode = wantsBass || bassFile != nil
 if let unknown = args.first(where: { $0.hasPrefix("-") }) { usageError("\"\(unknown)\" isn't an option.") }
 
 signal(SIGINT) { _ in requestEnd() }
@@ -1558,6 +2035,7 @@ atexit { restoreTerminal() }
 
 motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
+if runBassMode { runBass(file: bassFile) }
 
 if wantsSweep || !args.isEmpty {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
