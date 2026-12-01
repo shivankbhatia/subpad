@@ -1,152 +1,132 @@
-```text
-────────────────────────  a90.com presents  ─────────────────────────
-
-    _   __ ____      _____  ____   ______ ___     __ __  ______ ____
-   / | / // __ \    / ___/ / __ \ / ____//   |   / //_/ / ____// __ \
-  /  |/ // / / /    \__ \ / /_/ // __/  / /| |  / ,<   / __/  / /_/ /
- / /|  // /_/ /    ___/ // ____// /___ / ___ | / /| | / /___ / _, _/
-/_/ |_/ \____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|
-
-─  haptic voice synthesis  ─────────────────────────────  trackpad  ─
-```
-
-**Mute your Mac. Your trackpad will still talk.**
-
-There's no speaker in a MacBook trackpad, just a small haptic motor that taps the glass so you feel a click.
-NO SPEAKER drives that motor up to 4,000 times a second, fast enough to make sound you can hear, and turns it
-into a voice. It talks, sings, raps, and becomes an instrument under your finger.
-
-One command. About a minute and a half. No speakers used.
-
-<!-- demo video: drag an .mp4 here in GitHub's editor -->
-
-## 01 / before you start
+> [!WARNING]
+> **Disclaimer: use at your own risk.** subpad drives your Mac's trackpad haptic motor through a private,
+> undocumented macOS framework, far more than normal clicking does. Apple publishes no specs for this motor, and
+> subpad's safety limits are best-effort estimates, not guarantees. **You alone are responsible for using this
+> software. The authors and contributors of this repository accept no responsibility for any damage to your Mac,
+> its trackpad, or anything else**, including hardware wear or failure, data loss, or voided warranty coverage.
+> The software is provided "as is", without warranty of any kind (see [LICENSE](LICENSE)).
 
 ```text
-[ mute your mac ]        it still talks; that's the point
-[ put it on a table ]    on your lap it's much quieter
-[ hands off the glass ]  until it asks you to touch it
+   _____ __  ______  ____  ___    ____
+  / ___// / / / __ )/ __ \/   |  / __ \
+  \__ \/ / / / __  / /_/ / /| | / / / /
+ ___/ / /_/ / /_/ / ____/ ___ |/ /_/ /
+/____/\____/_____/_/   /_/  |_/_____/
+
+─  audio → haptics  ───────────────────────────────  trackpad  ─
 ```
 
-**Space** skips a part. **q** or **Ctrl-C** goes to the end.
+**A subwoofer for your trackpad.** subpad listens to whatever your Mac is playing and turns the bass and the
+kick drum into vibration you feel under your fingers, through the Force Touch trackpad's haptic motor.
 
-## 02 / run it
+## 01 / what it does
 
-`[ one line ]`
+- **bass mode** (`b`): follows one frequency band (the mid band, 150–400 Hz, by default) and turns its loudness
+  and pitch into continuous vibration.
+- **kick mode** (`k`): ignores everything except the kick drum, and gives one fixed low thump per kick, like a
+  Force Touch press.
+- **live spectrum** of the whole song, 20 Hz–20 kHz, in the terminal. Click or drag on it to choose the band.
+- **follows your volume**: quieter audio means softer vibration, and muting your Mac stops it completely.
 
-```sh
-curl -fsSL a90.com/nospeaker | sh
-```
+## 02 / needs
 
-Downloads the latest release to `~/.local/bin/nospeaker` and starts the show. `a90.com/nospeaker` points
-to [play.sh](play.sh) in this repo, so you can read what it runs first.
+- A Force Touch trackpad (MacBooks from 2015 on, or a Magic Trackpad 2 or newer)
+- macOS 14.2 or later, to capture system audio (`--file` works on older versions)
+- Xcode or the Command Line Tools to build (`xcode-select --install`)
+- A terminal window of at least 80 × 24
 
-`[ download ]`
-
-Grab `nospeaker.zip` from the [latest release](https://github.com/os6/nospeaker/releases/latest),
-unzip it and run `./nospeaker` in Terminal. Signed with a Developer ID and notarized by Apple.
-
-`[ from source ]`
-
-Needs Xcode or the Command Line Tools (`xcode-select --install`). Builds one program for Apple Silicon
-and Intel Macs.
+## 03 / build and run
 
 ```sh
-git clone https://github.com/os6/nospeaker
-cd nospeaker
+git clone https://github.com/shivankbhatia/subpad
+cd subpad
 ./build.sh
-./nospeaker
+./subpad
 ```
 
-## 03 / play with it
+The first time you run it, macOS asks for permission to record system audio. Allow your terminal under
+**System Settings › Privacy & Security › Screen & System Audio Recording**, then run it again.
+subpad listens only; your speakers keep playing as normal.
 
 ```text
-./nospeaker "hello there"            say anything
-./nospeaker --voice Daniel "hello"   in another macOS voice
-./nospeaker --sweep                  a rising tone, 100 Hz to 4 kHz
-
---dark                               white on black
---plain                              no visuals, plain text
+./subpad                          open the panel and feel system audio
+./subpad --file song.mp3          play a file and feel it instead
+./subpad --mode kick              start in kick mode
+./subpad --band low               start on a band: sub | low | mid | high | full | 80-300
+./subpad --sweep                  motor test: a rising tone, 100 Hz to 4 kHz
+./subpad --dark                   white on black
+./subpad --plain                  one status line, no panel
+./subpad --help                   everything else
 ```
 
-## 04 / needs
-
-A Force Touch trackpad (built into MacBooks from 2015 on, or a Magic Trackpad 2 or newer), and macOS 12 or
-later on Apple Silicon, or macOS 13 or later on Intel. Without a Force Touch trackpad, it says so and exits.
+## 04 / controls
 
 ```text
-tested on
+b             bass mode on the mid band
+k             kick mode
+space         on / off
+↑ ↓   ← →     select a row / change it
+[ ]           previous / next band
+- +           gain          (follows your Mac's volume; 0 when muted)
+, .           sensitivity   (higher catches more kicks)
+r             relearn the kick (when the song changes)
+q  esc        quit
 
-MacBook Pro (Mac17,10)   M5 Max   macOS 27.2.1   everything works
+mouse         click the graph to move the band there; drag across it to set its range
 ```
 
-Not tested yet: Intel Macs, a Magic Trackpad, and older versions of macOS. MultitouchSupport is private, so
-older systems may lack the functions it uses, and loudness differs between trackpads. If you try it on another
-Mac, open an issue with your model, your macOS version and how it sounded.
+The panel shows:
+
+- **the controls**: power, mode, band, gain and sensitivity
+- **the spectrum**: bright inside your band, grey in the rest of the range you can select, faint outside it
+- **a green line** under the graph, marking where the band can go (30 Hz–4 kHz). It thickens on every kick.
+- **the status row**: whether there's audio, how much of the song is in your band, the kick detector's state
+  (`○` learning, `●` locked) and the tempo
+- **three traffic lights** showing the motor's heat: green ok, yellow warm, red limiting
 
 ## 05 / how it works
 
 ```text
-say ──▶ formants ──▶ two tones ──▶ motor ──▶ glass
-        per 10 ms    F1 + F2       haptics   sound
+system audio ─▶ band filter ─▶ loudness · pitch ──────────────▶ bass mode ─┐
+  (macOS tap)    (48 dB/oct)    in-band share gate                         ├─▶ safety limits ─▶ haptic motor
+              └▶ kick detector (learned kick shape + beat grid) ▶ kick mode ─┘
+              └▶ FFT ─▶ spectrum display
 ```
 
-**Why you can hear it.** The trackpad has no speaker, but the motor moves the glass. Driven back and forth
-hundreds or thousands of times a second, the glass vibrates fast enough to make sound you can hear. It's quiet
-because the motor is built for short taps, not for sound.
+- **Capture.** A private macOS audio tap (macOS 14.2+) copies the system mix without muting it.
+- **Band.** Steep filters (8th-order, 48 dB per octave) isolate the selected band. The vibration is weighted by
+  how much of the whole song is actually in that band, so a quiet band feels quiet instead of being boosted up.
+- **Bass mode.** Your band's loudness and pitch become motor tones. The motor can't play below about 100 Hz,
+  so sub-bass is played as higher harmonics of the same note.
+- **Kick detection.** A bank of filters watches how sharply each band jumps, from 40–300 Hz plus the beater's
+  click around 3.5 kHz. subpad learns what this song's kick looks like from the cleanest hits, then picks that
+  pattern out even under a busy bassline. It also locks onto the tempo to catch kicks the bass is covering up.
+  It starts learning again after a few seconds of silence, or when you press `r`.
+- **Spectrum.** A 4096-point FFT of the full mix, 30 times a second, scaled by your system volume.
 
-**The motor.** `MultitouchSupport` is the private framework macOS uses for the trackpad. Its function
-`MTActuationCreateFromDictionary` takes a description of a vibration, a list of sine tones with a frequency,
-a strength and a length each, and `MTActuationActuate` plays it on the motor. Apple's public haptics API only
-offers three fixed taps.
+## 06 / safety limits
 
-**The range.** Measured with the MacBook's own microphone, every semitone from 98 Hz to 3,951 Hz: how loud it
-is over a quiet room, and how much of the sound is the note itself.
+Every vibration passes through one function that enforces:
 
-```text
-│                                      ###
-│                          #+#     +++#####        #
-│                         +#+#+   .+++#####       .#
-│              .       ++++#+#+   .+++#####    # #.# #
-│   ++        +. . #..+++++#+#++++.+++#####+ #####.###          .#
-│   +++#.     +...+#..+++++#+#++++.+++#####+ #####.####+        .#
-│  ++++#...   +...+#..+++++#+#++++.+++#####+.#####.####+        .#
-│ .++++#...++++...+#..+++++#+#++++.+++#####+.#####.####+  +#    .#
-│..++++#...++++...+#..+++++#+#++++.+++#####+.#####.####+#.+#  .#.#
-│..++++#...++++...+#..+++++#+#++++.+++#####+.#####.####+#.+#+..#.#
-└─────────────────────────────────────────────────────────────────
-      131         262         523         1047        2093    3951
-   public notes stop at 600 Hz ─┘
+| limit | value |
+|---|---|
+| frequency | 100–4000 Hz only |
+| strength | at most 85% of what the driver allows |
+| pulse length | 2–25 ms |
+| heat | the average strength over ~3 s is held at 0.35 or below (red light) |
+| mute / zero volume | no vibration at all |
 
-across: every semitone, in Hz · up: loudness, +16 to +34 dB
-# clean note   + fair   . mostly buzz
-```
+These keep the motor inside the range macOS's own clicks use, but they are estimates. See the disclaimer at
+the top. For long listening, kick mode is the gentlest: short thumps with gaps between them. Stop if the
+trackpad feels warm or its click starts to feel different.
 
-It's loud from about 100 Hz to 4 kHz, with a few dead spots where the glass resonates. Its loudest, cleanest
-notes are around 1 kHz, which covers the most important part of a voice.
+## 07 / inspiration
 
-**The voice.** macOS's own voice speaks the line into memory. Every 10 ms, linear prediction finds the voice's
-two strongest resonances (formants), its loudness and its pitch. The motor plays those two resonances as tones,
-restarted on every beat of the pitch, so they buzz like a voice instead of whistling. Hiss sounds (s, f, t)
-become quick bursts of high tones. Two resonances beat three: in a blind test they were clearer, and louder,
-because the motor's strength is split fewer ways.
+subpad is inspired by **[nospeaker](https://github.com/os6/nospeaker)** by Cody Collier, which showed that a
+MacBook trackpad's haptic motor can make sound. subpad builds on its trackpad haptic driver and its terminal
+rendering, under its MIT license. Everything audio-reactive is new: the system audio capture, band analysis,
+kick detection, the spectrum panel and the safety limits.
 
-It sounds robotic, and it's much easier to follow when you can read along, which is why the show types every
-line as it speaks.
+## 08 / license
 
-**The code.** One Swift file, [nospeaker.swift](nospeaker.swift), with no dependencies.
-
-## 06 / caveats
-
-- **Is it safe?** It never drives the motor past its normal maximum strength. Going past it is possible and
-  louder, but the driver starts to stall, so nospeaker doesn't.
-- MultitouchSupport is private and undocumented, so a macOS update could break this.
-
-The MultitouchSupport function names were learned from the open-source Tactile project. Everything else was
-measured on a MacBook.
-
-```text
-──────────────────────  thanks for listening  ───────────────────────
-```
-
-Made by [Cody Collier](https://x.com/codycollier) · [a90.com](https://a90.com) · [MIT license](LICENSE)
+MIT. See [LICENSE](LICENSE). The original project's copyright notice is kept, as its license requires.

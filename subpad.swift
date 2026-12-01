@@ -1,11 +1,11 @@
-// thrum
+// subpad
 //
-// Feel your Mac's audio through its trackpad. thrum taps system audio (macOS 14.2+), follows one frequency
+// Feel your Mac's audio through its trackpad. subpad taps system audio (macOS 14.2+), follows one frequency
 // band, tracks its loudness, kicks and pitch, and maps them onto the Force Touch trackpad's haptic motor.
 //
-//   thrum                       the control panel (arrows to adjust, q to quit)
-//   thrum --file song.mp3       play a file and feel it (no system tap needed)
-//   thrum --sweep               motor test: a rising tone, 100 Hz to 4 kHz
+//   subpad                       the control panel (arrows to adjust, q to quit)
+//   subpad --file song.mp3       play a file and feel it (no system tap needed)
+//   subpad --sweep               motor test: a rising tone, 100 Hz to 4 kHz
 //   options                        --band --mode --gain --sensitivity --dark --plain
 //
 // Signal chain: system tap → mono → 2× high-pass + 2× low-pass (the band) → fast/slow envelopes (kicks)
@@ -44,7 +44,7 @@ func waitUntil(_ t: UInt64) {
 }
 
 /// Stops with a plain explanation: a headline, then what happened and what to do, indented.
-func fail(_ message: String, headline: String = "thrum can't run on this Mac.", code: Int32 = 1) -> Never {
+func fail(_ message: String, headline: String = "subpad can't run on this Mac.", code: Int32 = 1) -> Never {
     restoreTerminal()
     let body = message.split(separator: "\n", omittingEmptySubsequences: false).map { "  " + $0 }.joined(separator: "\n")
     FileHandle.standardError.write(("\n  " + headline + "\n\n" + body + "\n\n").data(using: .utf8)!)
@@ -52,7 +52,7 @@ func fail(_ message: String, headline: String = "thrum can't run on this Mac.", 
 }
 /// A mistake in how it was run: says what's wrong and points at --help.
 func usageError(_ message: String) -> Never {
-    fail(message + "\nSee thrum --help for the options.", headline: "thrum didn't understand that.", code: 64)
+    fail(message + "\nSee subpad --help for the options.", headline: "subpad didn't understand that.", code: 64)
 }
 
 // MARK: - The haptic motor (MultitouchSupport, resolved at run time)
@@ -668,12 +668,12 @@ final class SystemTapSource: AudioSource {
 
     func start(_ onBuffer: @escaping (UnsafeBufferPointer<Float>, Double) -> Void) -> Bool {
         let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
-        desc.name = "thrum"
+        desc.name = "subpad"
         desc.muteBehavior = .unmuted      // speakers keep playing
         desc.isPrivate = true
         guard AudioHardwareCreateProcessTap(desc, &tap) == noErr, let outUID = defaultOutputUID() else { stop(); return false }
         let dict: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "thrum-tap",
+            kAudioAggregateDeviceNameKey: "subpad-tap",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceMainSubDeviceKey: outUID,
             kAudioAggregateDeviceIsPrivateKey: true,
@@ -883,7 +883,7 @@ var panelOriginX = 0, panelOriginY = 0   // where the 80×24 panel sits in the w
 var dragStartCol: Int?
 var dragMoved = false
 
-/// Sets a custom band, kept inside what thrum listens to (30 Hz–4 kHz) and at least a third of an octave wide.
+/// Sets a custom band, kept inside what subpad listens to (30 Hz–4 kHz) and at least a third of an octave wide.
 func setBand(_ lo: Double, _ hi: Double) {
     var l = lo, h = max(hi, lo * 1.26)
     if l < listenLoHz { h *= listenLoHz / l; l = listenLoHz }   // slide inside, keeping the width
@@ -1144,11 +1144,11 @@ func asciiBar(_ v: Double, width: Int) -> String {
 // MARK: - Panel
 
 let wordmark = [
-    "  ________  ______  __  ____  ___",
-    " /_  __/ / / / __ \\/ / / /  |/  /",
-    "  / / / /_/ / /_/ / / / / /|_/ / ",
-    " / / / __  / _, _/ /_/ / /  / /  ",
-    "/_/ /_/ /_/_/ |_|\\____/_/  /_/   ",
+    "   _____ __  ______  ____  ___    ____ ",
+    "  / ___// / / / __ )/ __ \\/   |  / __ \\",
+    "  \\__ \\/ / / / __  / /_/ / /| | / / / /",
+    " ___/ / /_/ / /_/ / ____/ ___ |/ /_/ / ",
+    "/____/\\____/_____/_/   /_/  |_/_____/  ",
 ]
 let wordmarkWidth = wordmark.map(\.count).max() ?? 0
 var bassSourceName = "system audio"
@@ -1282,7 +1282,7 @@ var greenC: UInt8 { lightTheme ? 28 : 41 }
 
 /// Bars for the whole mix, 20 Hz–20 kHz. Brightness says what it means: the selected band is bright (bold while
 /// the motor plays), the rest of the selectable range is mid-grey, and outside it (below 30 Hz, above 4 kHz) the
-/// bars still move but stay faint: thrum never uses that audio.
+/// bars still move but stay faint: subpad never uses that audio.
 func drawSpectrum(_ cv: Canvas, _ c: BassConfig, _ f: BassFrame, _ t: Double) {
     let bandLo = specCol(c.band.lo), bandHi = specCol(c.band.hi)
     let okLo = specCol(listenLoHz), okHi = specCol(listenHiHz)
@@ -1330,7 +1330,7 @@ func drawSpectrum(_ cv: Canvas, _ c: BassConfig, _ f: BassFrame, _ t: Double) {
 func drawPanel(_ cv: Canvas, _ c: BassConfig, _ f: BassFrame, _ t: Double) {
     cv.clear()
     let L = panelLeft, R = panelLeft + panelWidth
-    cv.centered(headerY, "thrum  ·  " + bassSourceName, dimC)
+    cv.centered(headerY, "subpad  ·  " + bassSourceName, dimC)
 
     let x0 = (cv.w - wordmarkWidth) / 2
     for (i, line) in wordmark.enumerated() { cv.text(x0, wordmarkY + i, line, c.enabled ? inkC : midC, bold: true) }
@@ -1388,7 +1388,7 @@ func startPanel(_ engine: BassEngine) {
                 // Too small: say so, and pick up again as soon as it's big enough.
                 if !tooSmall || size != lastSize {
                     out(fillScreen() + "\u{1B}[1;1H" + screenBackground + "\u{1B}[38;2;\(rgbTable[Int(inkC)])m"
-                        + "  thrum needs a window of at least 80 × 24. Drag a corner to make it bigger.")
+                        + "  subpad needs a window of at least 80 × 24. Drag a corner to make it bigger.")
                 }
                 tooSmall = true; lastSize = size; cv.shown = nil
             } else {
@@ -1432,7 +1432,7 @@ func runBass(file: String?, panel: Bool) -> Never {
     } else if #available(macOS 14.2, *) {
         source = SystemTapSource()
     } else {
-        fail("System audio capture needs macOS 14.2 or later.\nTry: thrum --file <audio file>", headline: "thrum can't capture system audio.")
+        fail("System audio capture needs macOS 14.2 or later.\nTry: subpad --file <audio file>", headline: "subpad can't capture system audio.")
     }
 
     let engine = BassEngine(source: source)
@@ -1441,9 +1441,9 @@ func runBass(file: String?, panel: Bool) -> Never {
 
     // Start listening before taking the terminal, so a failure prints normally.
     guard engine.start() else {
-        if file != nil { fail("It couldn't read that audio file. Try an mp3, m4a, wav or aiff.", headline: "thrum can't play that file.") }
+        if file != nil { fail("It couldn't read that audio file. Try an mp3, m4a, wav or aiff.", headline: "subpad can't play that file.") }
         fail("It couldn't capture system audio.\nAllow your terminal under System Settings > Privacy & Security > Screen & System Audio Recording, then run it again.",
-             headline: "thrum couldn't listen to your Mac.")
+             headline: "subpad couldn't listen to your Mac.")
     }
 
     if panel {
@@ -1511,11 +1511,11 @@ func flag(_ f: String) -> Bool { if let i = args.firstIndex(of: f) { args.remove
 
 if flag("--help") || flag("-h") {
     print("""
-    thrum · feel your Mac's audio through the trackpad
+    subpad · feel your Mac's audio through the trackpad
 
-      thrum                        open the panel and feel system audio (macOS 14.2+)
-      thrum --file song.mp3        play a file and feel it instead
-      thrum --sweep                motor test: a rising tone, 100 Hz to 4 kHz
+      subpad                        open the panel and feel system audio (macOS 14.2+)
+      subpad --file song.mp3        play a file and feel it instead
+      subpad --sweep                motor test: a rising tone, 100 Hz to 4 kHz
 
       --band sub|low|mid|high|full|LO-HI     band to follow (default: mid, 150-400 Hz)
       --mode bass|kick                       bass: follow the band (default)  kick: a thump on each kick
@@ -1545,7 +1545,7 @@ let bassFile = option("--file", example: "song.mp3")
 applyBassOptions(band: option("--band", example: "mid"), mode: option("--mode", example: "kick"),
                  gain: option("--gain", example: "0.3"), sensitivity: option("--sensitivity", example: "0.5"))
 if let extra = args.first {
-    usageError(extra.hasPrefix("-") ? "\"\(extra)\" isn't an option." : "thrum doesn't take \"\(extra)\". To feel a file: thrum --file \(extra)")
+    usageError(extra.hasPrefix("-") ? "\"\(extra)\" isn't an option." : "subpad doesn't take \"\(extra)\". To feel a file: subpad --file \(extra)")
 }
 
 signal(SIGINT) { _ in bassQuit = true; stopRequested = true }

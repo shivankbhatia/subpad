@@ -3,6 +3,6 @@ nospeaker
 .DS_Store
 dist/
 nospeaker-dev
-thrum
+subpad
 *.mp3
 bandtest.wav

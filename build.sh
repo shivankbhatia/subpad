@@ -1,15 +1,15 @@
 #!/bin/sh
-# Builds thrum as one program for Apple Silicon and Intel Macs.
+# Builds subpad as one program for Apple Silicon and Intel Macs.
 #
-#   ./build.sh            build ./thrum (signed for this Mac only)
+#   ./build.sh            build ./subpad (signed for this Mac only)
 #   ./build.sh release    also sign it with your Developer ID, have Apple notarize it, and make
-#                         dist/thrum.zip, which runs on any Mac without security warnings
+#                         dist/subpad.zip, which runs on any Mac without security warnings
 set -e
 mode="$1"
 cd "$(dirname "$0")"
 
 fail() {
-    printf '\n  thrum: %s\n\n' "$1" >&2
+    printf '\n  subpad: %s\n\n' "$1" >&2
     exit 1
 }
 
@@ -32,16 +32,16 @@ fi
 
 mkdir -p build
 echo "building for Apple Silicon…"
-swiftc -O -target arm64-apple-macos12 thrum.swift -o build/thrum-arm64 \
+swiftc -O -target arm64-apple-macos12 subpad.swift -o build/subpad-arm64 \
     || fail "the Apple Silicon build failed (errors above). Make sure Xcode or the Command Line Tools are up to date."
 echo "building for Intel…"
-swiftc -O -target x86_64-apple-macos13 thrum.swift -o build/thrum-x86_64 \
+swiftc -O -target x86_64-apple-macos13 subpad.swift -o build/subpad-x86_64 \
     || fail "the Intel build failed (errors above). Make sure Xcode or the Command Line Tools are up to date."
 
-lipo -create build/thrum-arm64 build/thrum-x86_64 -output build/thrum
-codesign -s - -f build/thrum 2>/dev/null
-mv -f build/thrum thrum     # a rename, so a copy that's already running isn't disturbed
-echo "built ./thrum ($(lipo -archs thrum)). Run it with: ./thrum"
+lipo -create build/subpad-arm64 build/subpad-x86_64 -output build/subpad
+codesign -s - -f build/subpad 2>/dev/null
+mv -f build/subpad subpad     # a rename, so a copy that's already running isn't disturbed
+echo "built ./subpad ($(lipo -archs subpad)). Run it with: ./subpad"
 
 [ "$mode" = "release" ] || exit 0
 
@@ -51,7 +51,7 @@ identity=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer I
   Settings > Accounts > your team > Manage Certificates > + > Developer ID Application,
   then run ./build.sh release again."
 
-profile="${NOTARY_PROFILE:-thrum}"
+profile="${NOTARY_PROFILE:-subpad}"
 xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1 || fail "no saved notary sign-in called \"$profile\". Save one once (it asks for an app-specific password,
   made at account.apple.com > Sign-In and Security > App-Specific Passwords):
 
@@ -60,17 +60,17 @@ xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1 || fail "
   then run ./build.sh release again."
 
 echo "signing with $identity…"
-codesign --force --options runtime --timestamp --sign "$identity" thrum
-codesign --verify --strict thrum
+codesign --force --options runtime --timestamp --sign "$identity" subpad
+codesign --verify --strict subpad
 
 mkdir -p dist
-rm -f dist/thrum.zip
-ditto -c -k --norsrc --noextattr thrum dist/thrum.zip    # the program alone, at the top of the zip
+rm -f dist/subpad.zip
+ditto -c -k --norsrc --noextattr subpad dist/subpad.zip    # the program alone, at the top of the zip
 
 echo "sending to Apple for notarization (usually a minute or two)…"
-xcrun notarytool submit dist/thrum.zip --keychain-profile "$profile" --wait \
+xcrun notarytool submit dist/subpad.zip --keychain-profile "$profile" --wait \
     || fail "notarization didn't pass. See why with: xcrun notarytool log <submission id> --keychain-profile $profile"
 
-codesign --verify --strict -R="notarized" --check-notarization thrum \
+codesign --verify --strict -R="notarized" --check-notarization subpad \
     || fail "Apple accepted it, but macOS can't confirm the notarization yet. Try again in a minute."
-echo "released: dist/thrum.zip, signed and notarized. Attach it to the GitHub release."
+echo "released: dist/subpad.zip, signed and notarized. Attach it to the GitHub release."
