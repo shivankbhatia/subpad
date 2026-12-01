@@ -836,9 +836,15 @@ var bassMuted: Bool { (bassVolume ?? 1) <= 0.001 }
 
 // MARK: - Controls (shared by the panel and --plain)
 
-enum BassRow: Int, CaseIterable { case power, band, mode, gain, sensitivity }
+enum BassRow: Int, CaseIterable { case power, mode, band, gain, sensitivity }
 var bassSelected = BassRow.power
-let bassModes: [MapMode] = [.auto, .translate, .direct, .hybrid, .kick]
+/// The two modes: bass (auto picks translate / direct / hybrid from the band) and kick.
+let bassModes: [MapMode] = [.auto, .kick]
+
+/// b: bass. The mid band, with the mapping picked from the band.
+func bassPreset() { bass { $0.mode = .auto; $0.band = bassBands[2] }; bassSelected = .mode }
+/// k: kick. A fixed thump on each detected kick (on any band).
+func kickPreset() { bass { $0.mode = .kick }; bassSelected = .mode }
 var bassKeysOn = false
 
 /// One step on a row: right/up is +1, left/down is -1.
@@ -892,11 +898,12 @@ func handleMouse(btn: Int, x: Int, y: Int, press: Bool) {
     if btn & 64 != 0 { return }                                  // scroll wheel
     let cx = x - 1 - panelOriginX, cy = y - 1 - panelOriginY      // SGR coordinates are 1-based
     let col = min(specCol(listenHiHz), max(specCol(listenLoHz), cx - specX))
-    let onGraph = cy >= specTop && cy <= specTop + specRows + 1 && cx >= specX && cx < specX + specW
+    let onGraph = cy >= specTop && cy <= labelsY && cx >= specX && cx < specX + specW
     let motion = btn & 32 != 0, left = btn & 3 == 0
     if press && !motion && left {
         if onGraph { dragStartCol = col; dragMoved = false }
-        else if let r = BassRow(rawValue: cy - controlsTop) { bassSelected = r }
+        else if cy >= controlsTop, (cy - controlsTop) % rowStep == 0,
+                let r = BassRow(rawValue: (cy - controlsTop) / rowStep) { bassSelected = r }
     } else if press && motion && left, let s = dragStartCol {
         if col != s { dragMoved = true; setBand(specHz(Double(min(s, col))), specHz(Double(max(s, col)))) }
     } else if !press, let s = dragStartCol {
@@ -952,7 +959,9 @@ func pollBassKeys() {
         switch Character(UnicodeScalar(b[i])) {
         case "q", "Q": bassQuit = true
         case "r": kickResetRequested = true      // forget the learned kick, learn again
-        case " ", "b": hot(.power, 1)
+        case " ": hot(.power, 1)
+        case "b": bassPreset()
+        case "k": kickPreset()
         case "]": hot(.band, 1)
         case "[": hot(.band, -1)
         case "m": hot(.mode, 1)
@@ -960,10 +969,6 @@ func pollBassKeys() {
         case "-", "_": hot(.gain, -1)
         case ".", ">": hot(.sensitivity, 1)
         case ",", "<": hot(.sensitivity, -1)
-        case "k": moveSelection(-1)
-        case "j": moveSelection(1)
-        case "l": adjust(bassSelected, 1)
-        case "h": adjust(bassSelected, -1)
         default: break
         }
         i += 1
@@ -976,7 +981,7 @@ func bassHUD(_ c: BassConfig, _ f: BassFrame) {
     let meter = f.active ? asciiBar(Double(f.level), width: 12) : "[ silent   ]"
     let macVolume = bassVolume.map { " | vol \(Int(($0 * 100).rounded()))%" } ?? ""
     let line = " bass \(c.enabled ? "ON " : "OFF") | \(c.band.name) \(Int(c.band.lo))-\(Int(c.band.hi)) Hz | "
-        + "\(c.mode == .auto ? "auto>" : "")\(m.rawValue) | gain \(String(format: "%.2f", c.gain)) | "
+        + "\(c.mode == .kick ? "kick" : "bass auto>" + m.rawValue) | gain \(String(format: "%.2f", c.gain)) | "
         + "sens \(String(format: "%.2f", c.sensitivity))\(macVolume) | \(meter)"
     fputs("\r\u{1B}[K" + line, stdout); fflush(stdout)
 }
@@ -1086,8 +1091,9 @@ func applyTheme(light: Bool) {
 }
 
 final class Canvas {
-    let w = 80, h = 24
-    var cells = [Cell](repeating: Cell(), count: 80 * 24)
+    let w: Int, h: Int
+    var cells: [Cell]
+    init(w: Int = 80, h: Int = 24) { self.w = w; self.h = h; cells = [Cell](repeating: Cell(), count: w * h) }
     func clear() { for i in cells.indices { cells[i] = Cell() } }
     func put(_ x: Int, _ y: Int, _ ch: Character, _ fg: UInt8, bg: UInt8 = 16, bold: Bool = false) {
         guard x >= 0, y >= 0, x < w, y < h else { return }
@@ -1151,9 +1157,10 @@ var panelThread: Thread?
 
 /// A rule across the panel, with an optional label on the left (quiet) and the right (bold).
 func rule(_ cv: Canvas, y: Int, left: String = "", right: String = "") {
-    for x in 4..<76 { cv.put(x, y, "─", ruleC) }
-    if !left.isEmpty { cv.text(6, y, " " + left + " ", midC) }
-    if !right.isEmpty { cv.text(72 - right.count, y, " " + right + " ", inkC, bold: true) }
+    let L = panelLeft, R = panelLeft + panelWidth
+    for x in (L + 4)..<(R - 4) { cv.put(x, y, "─", ruleC) }
+    if !left.isEmpty { cv.text(L + 6, y, " " + left + " ", midC) }
+    if !right.isEmpty { cv.text(R - 8 - right.count, y, " " + right + " ", inkC, bold: true) }
 }
 
 // ---- spectrum: the whole mix, 20 Hz to 20 kHz on a log axis ----
@@ -1212,9 +1219,12 @@ func spectrumMagnitudes(_ x: [Float]) -> [Double] {
     return (0..<(n / 2)).map { sqrt(re[$0] * re[$0] + im[$0] * im[$0]) * 4 / Double(n) }
 }
 
-/// Layout: controls on rows 7–11, spectrum bars on rows 13–20, selection line 21, labels 22.
-let controlsTop = 7, specTop = 13
-let specX = 4, specW = 72, specRows = 8
+/// Layout (80×24, centred in the window): header 0, wordmark 1–5, rule 6, controls 7–11, rule 12,
+/// spectrum 13–20, selection line 21, labels 22, keys 23.
+let panelLeft = 0, panelWidth = 80
+let headerY = 0, wordmarkY = 1, rule1Y = 6, controlsTop = 7, rowStep = 1, rule2Y = 12
+let specTop = 13, specRows = 8, lineY = 21, labelsY = 22, keysY = 23
+let specX = 4, specW = 72
 let specLoHz = 20.0, specHiHz = 20000.0
 /// The range the band can be placed in. The spectrum shows everything; outside this it's drawn faint.
 let listenLoHz = 30.0, listenHiHz = 4000.0
@@ -1222,9 +1232,7 @@ func specHz(_ col: Double) -> Double { specLoHz * pow(specHiHz / specLoHz, col /
 func specCol(_ hz: Double) -> Int { Int((log(hz / specLoHz) / log(specHiHz / specLoHz) * Double(specW - 1)).rounded()) }
 
 // Display state, owned by the panel thread.
-var specLevel = [Double](repeating: 0, count: specW)
-var specPeak = [Double](repeating: 0, count: specW)
-var specPeakAt = [Double](repeating: 0, count: specW)
+var specLevel: [Double] = [], specPeak: [Double] = [], specPeakAt: [Double] = []
 
 /// One frame: FFT the mix, take each column's loudest bin (-60…0 dBFS → 0…1), rise fast, fall slowly,
 /// and hold peaks for a moment before they drop.
@@ -1235,6 +1243,9 @@ func updateSpectrum(_ tap: SpectrumTap, _ t: Double, _ dt: Double) {
     let volume = Double(bassVolume ?? 1)
     let mags = spectrumMagnitudes(x)
     let binHz = rate / Double(SpectrumTap.size)
+    if specLevel.count != specW {   // the window changed width
+        specLevel = [Double](repeating: 0, count: specW); specPeak = specLevel; specPeakAt = specLevel
+    }
     for c in 0..<specW {
         let lo = specHz(Double(c) - 0.5), hi = specHz(Double(c) + 0.5)
         let k0 = max(1, Int(lo / binHz)), k1 = min(mags.count - 1, max(k0, Int(hi / binHz)))
@@ -1249,6 +1260,22 @@ func updateSpectrum(_ tap: SpectrumTap, _ t: Double, _ dt: Double) {
 }
 
 let eighths: [Character] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+/// Motor heat as macOS traffic lights (red · yellow · green), right end of the spectrum rule. One is lit:
+/// green while the motor's running average is comfortably under its heat budget, yellow from 70% of it,
+/// red while the heat limiter is actually scaling vibration down. The other two stay faint.
+let macRedC: UInt8 = 196, macYellowC: UInt8 = 220, macGreenC: UInt8 = 34
+func installMacColors() {   // exact macOS window-button colours, whatever the terminal's palette
+    rgbTable[Int(macRedC)] = "255;95;87"; rgbTable[Int(macYellowC)] = "254;188;46"; rgbTable[Int(macGreenC)] = "40;200;64"
+}
+func drawMotorLights(_ cv: Canvas, y: Int) {
+    let state = motorLimit < 0.98 ? 0 : motorLoad > 0.7 * motorAvgBudget ? 1 : 2
+    let x = panelLeft + panelWidth - 13
+    cv.text(x, y, "       ", ruleC)                       // clear the rule under them, a space either side
+    for (i, color) in [macRedC, macYellowC, macGreenC].enumerated() {
+        cv.put(x + 1 + 2 * i, y, "●", i == state ? color : faintC, bold: i == state)
+    }
+}
 
 /// The one colour in the panel: green marks where the band can go. Darker on the light theme.
 var greenC: UInt8 { lightTheme ? 28 : 41 }
@@ -1302,47 +1329,47 @@ func drawSpectrum(_ cv: Canvas, _ c: BassConfig, _ f: BassFrame, _ t: Double) {
 
 func drawPanel(_ cv: Canvas, _ c: BassConfig, _ f: BassFrame, _ t: Double) {
     cv.clear()
-    cv.centered(0, "thrum  ·  " + bassSourceName, dimC)
+    let L = panelLeft, R = panelLeft + panelWidth
+    cv.centered(headerY, "thrum  ·  " + bassSourceName, dimC)
 
-    let x0 = (80 - wordmarkWidth) / 2
-    for (i, line) in wordmark.enumerated() { cv.text(x0, 1 + i, line, c.enabled ? inkC : midC, bold: true) }
-    rule(cv, y: 6, left: "audio → haptics", right: c.enabled ? "● live" : "○ paused")
+    let x0 = (cv.w - wordmarkWidth) / 2
+    for (i, line) in wordmark.enumerated() { cv.text(x0, wordmarkY + i, line, c.enabled ? inkC : midC, bold: true) }
+    rule(cv, y: rule1Y, left: "audio → haptics", right: c.enabled ? "● live" : "○ paused")
 
     // Controls.
     let m = BassEngine.resolve(c)
     let vol = bassMuted ? "muted" : bassVolume.map { "vol \(Int(($0 * 100).rounded()))%" } ?? "vol -"
     let rows: [(row: BassRow, label: String, value: String, bar: Double?, keys: String)] = [
         (.power, "power", c.enabled ? "ON" : "OFF", nil, "space"),
+        (.mode, "mode", c.mode == .kick ? "kick" : "bass  ·  auto › \(m.rawValue)", nil, "b  k"),
         (.band, "band", "\(c.band.name)  \(Int(c.band.lo))–\(Int(c.band.hi)) hz", nil, "[ ]  click"),
-        (.mode, "mode", c.mode == .auto ? "auto › \(m.rawValue)" : m.rawValue, nil, "m"),
         (.gain, "gain", String(format: "%.2f  ", c.gain) + vol, c.gain / 0.5, "- +"),
         (.sensitivity, "sensitivity", String(format: "%.2f", c.sensitivity), c.sensitivity / 2, ", ."),
     ]
     for (i, r) in rows.enumerated() {
-        let y = controlsTop + i, sel = r.row == bassSelected
+        let y = controlsTop + i * rowStep, sel = r.row == bassSelected
         let bg = sel ? faintC : paperC
-        if sel { for x in 4..<76 { cv.put(x, y, " ", inkC, bg: bg) } }
-        cv.text(5, y, sel ? "▸" : " ", inkC, bg: bg, bold: true)
-        cv.text(7, y, r.label, sel ? inkC : bodyC, bg: bg, bold: sel)
+        if sel { for x in (L + 4)..<(R - 4) { cv.put(x, y, " ", inkC, bg: bg) } }
+        cv.text(L + 5, y, sel ? "▸" : " ", inkC, bg: bg, bold: true)
+        cv.text(L + 7, y, r.label, sel ? inkC : bodyC, bg: bg, bold: sel)
         if let v = r.bar {
-            cv.text(21, y, asciiBar(v, width: 18), sel ? inkC : midC, bg: bg)
-            cv.text(41, y, r.value, sel ? inkC : bodyC, bg: bg)
+            cv.text(L + 21, y, asciiBar(v, width: 18), sel ? inkC : midC, bg: bg)
+            cv.text(L + 41, y, r.value, sel ? inkC : bodyC, bg: bg)
         } else {
             let off = r.row == .power && !c.enabled
-            cv.text(21, y, r.value, off ? dimC : (sel ? inkC : bodyC), bg: bg, bold: r.row == .power)
+            cv.text(L + 21, y, r.value, off ? dimC : (sel ? inkC : bodyC), bg: bg, bold: r.row == .power || r.row == .mode)
         }
-        cv.text(74 - r.keys.count, y, r.keys, dimC, bg: bg)
+        cv.text(R - 6 - r.keys.count, y, r.keys, dimC, bg: bg)
     }
 
     // Spectrum.
-    let kickState = (f.kickLearned < 4 ? "kick learning" : "kick locked")
-        + (f.beatPeriod > 0 ? " · \(Int((60 / f.beatPeriod).rounded())) bpm" : "")
-    let status = (f.active ? "listening" : "silent") + String(format: " · in band %.0f%% · ", f.share * 100) + kickState
-    let heat = motorLimit < 0.98 ? String(format: "heat limit %.0f%%", motorLimit * 100) : "heat ok"
-    rule(cv, y: specTop - 1, left: status, right: heat)
+    let kick = "kick " + (f.kickLearned < 4 ? "○" : "●") + (f.beatPeriod > 0 ? "  \(Int((60 / f.beatPeriod).rounded())) bpm" : "")
+    let status = (f.active ? "listening" : "silent") + String(format: "  ·  in band %.0f%%  ·  ", f.share * 100) + kick
+    rule(cv, y: rule2Y, left: status)
+    drawMotorLights(cv, y: rule2Y)
     drawSpectrum(cv, c, f, t)
 
-    cv.centered(23, "↑↓ select   ←→ adjust   click/drag graph: band   space on/off   q quit", midC)
+    cv.centered(keysY, "↑↓ select  ←→ adjust  b bass  k kick  drag graph: band  space on/off  q quit", midC)
 }
 
 func startPanel(_ engine: BassEngine) {
@@ -1432,7 +1459,7 @@ func runBass(file: String?, panel: Bool) -> Never {
             bassPlainRaw = true
             bassKeysOn = true
         }
-        fputs("\n keys: space on/off  [ ] band  m mode  - + gain  , . sensitivity  q quit\n\n", stdout)
+        fputs("\n keys: b bass  k kick  space on/off  [ ] band  - + gain  , . sensitivity  q quit\n\n", stdout)
     }
 
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
@@ -1455,8 +1482,11 @@ func applyBassOptions(band: String?, mode: String?, gain: String?, sensitivity: 
         }
     }
     if let v = mode {
-        guard let m = MapMode(rawValue: v) else { usageError("--mode takes auto, translate, direct, hybrid or kick.") }
-        bass { $0.mode = m }
+        switch v {
+        case "bass", "auto": bass { $0.mode = .auto }
+        case "kick": bass { $0.mode = .kick }
+        default: usageError("--mode takes bass or kick.")
+        }
     }
     if let v = gain {
         guard let g = Double(v), (0.1...0.5).contains(g) else { usageError("--gain takes a number from 0.1 to 0.5.") }
@@ -1488,18 +1518,19 @@ if flag("--help") || flag("-h") {
       thrum --sweep                motor test: a rising tone, 100 Hz to 4 kHz
 
       --band sub|low|mid|high|full|LO-HI     band to follow (default: mid, 150-400 Hz)
-      --mode auto|translate|direct|hybrid|kick   how the band becomes vibration (default: auto;
-                                             kick = only the hits, as a fixed thump)
+      --mode bass|kick                       bass: follow the band (default)  kick: a thump on each kick
       --gain 0.1-0.5                         motor strength (follows your Mac's volume; 0 when muted)
       --sensitivity 0-2                      higher catches more kicks (default: 0.10)
                                              kicks are found by a learned kick shape, on any band; r relearns
       --dark                                 white on black instead of black on off-white
       --plain                                one status line instead of the panel
 
-      keys  ↑↓ select  ←→ adjust  space on/off  [ ] band  m mode  - + gain  , . sensitivity  q quit
+      keys  b bass (mid band)  k kick  ↑↓ select  ←→ adjust  space on/off  [ ] band  - + gain
+            , . sensitivity  m switch mode  r relearn the kick  q quit
       mouse click the graph to move the band there, drag across it to set the band's range
 
-    Motor limits: 100-4000 Hz, at most 85% strength, and a heat limiter that backs off on long loud stretches.
+    Motor limits: 100-4000 Hz, at most 85% strength, and a heat limiter that backs off on long loud stretches
+    (panel lights: green ok, yellow warm, red limiting).
     First run: allow your terminal under System Settings > Privacy & Security > Screen & System Audio Recording.
     Haptic driver from nospeaker by Cody Collier (MIT).
     """)
@@ -1507,10 +1538,11 @@ if flag("--help") || flag("-h") {
 }
 
 applyTheme(light: !flag("--dark"))
+installMacColors()
 let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
 let bassFile = option("--file", example: "song.mp3")
-applyBassOptions(band: option("--band", example: "mid"), mode: option("--mode", example: "auto"),
+applyBassOptions(band: option("--band", example: "mid"), mode: option("--mode", example: "kick"),
                  gain: option("--gain", example: "0.3"), sensitivity: option("--sensitivity", example: "0.5"))
 if let extra = args.first {
     usageError(extra.hasPrefix("-") ? "\"\(extra)\" isn't an option." : "thrum doesn't take \"\(extra)\". To feel a file: thrum --file \(extra)")
