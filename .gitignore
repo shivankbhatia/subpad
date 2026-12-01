@@ -2,3 +2,7 @@ build/
 nospeaker
 .DS_Store
 dist/
+nospeaker-dev
+thrum
+*.mp3
+bandtest.wav
